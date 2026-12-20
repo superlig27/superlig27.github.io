@@ -992,6 +992,32 @@ body{
    burada kullanıcıdan bir karar isteniyor, haber verilmiyor. Toast
    2,6 saniyede siliniyor; oyuncu tam o sırada başka yere bakıyorsa
    sürümün eskidiğini hiç öğrenemezdi.                              */
+/* Üst çubuktaki "Tahminler" bağlantısına iliştirilen sayaç.
+   position:absolute + nav bağlantısının position:relative olması
+   gerekir; bağlantı zaten relative değilse diye burada veriliyor. */
+.nav-links a{ position:relative; }
+.nav-rozet{
+  position:absolute; top:-3px; right:-7px;
+  min-width:17px; height:17px; padding:0 4px;
+  display:flex; align-items:center; justify-content:center;
+  font-size:10.5px; font-weight:800; line-height:1;
+  color:#0a0a10; background:var(--gold);
+  border-radius:9px; box-shadow:0 0 0 2px var(--bg, #06060c);
+  pointer-events:none;
+}
+.nav-rozet[hidden]{ display:none; }
+
+/* Tahminler sayfasının başındaki hatırlatma afişi */
+.eksik-afis{
+  display:flex; align-items:center; gap:12px; flex-wrap:wrap;
+  margin:0 0 16px; padding:13px 15px;
+  border:1px solid var(--gold); border-radius:var(--r-md);
+  background:color-mix(in srgb, var(--gold) 9%, transparent);
+}
+.eksik-afis .ikon{ font-size:17px; line-height:1; }
+.eksik-afis .yazi{ flex:1; min-width:180px; font-size:13px; }
+.eksik-afis .yazi b{ color:var(--gold); }
+
 #surumBar{
   /* left:0/right:0 + margin-inline:auto ile ortalanıyor, left:50% ile
      DEĞİL: sabit konumlu bir kutuya yalnızca left:50% verilince kullanılabilir
@@ -4276,6 +4302,17 @@ function mySeason(){ return Store.season[Store.me?.uid] || {}; }
 
 function predictionsOf(uid){ return Store.predictions[uid] || {}; }
 
+/* Tahmine AÇIK olup senin girmediğin maçlar, ilk başlayan başta.
+   canPredict kullanılıyor (matchState==='open' && oran/erken pencere),
+   yani "henüz açılmamış" maçlar sayılmaz — açılmamış bir maç için
+   "girmedin" demek yanlış olurdu, girilemez zaten.                 */
+function eksikTahminler(){
+  if (!isLoggedIn()) return [];
+  const benim = myPredictions();
+  return FIXTURES.filter(m => canPredict(m) && !benim[m.id])
+                 .sort((a, b) => new Date(a.dt) - new Date(b.dt));
+}
+
 /* ============================================================
    YAZMA
    ============================================================ */
@@ -4891,7 +4928,9 @@ function mountChrome(active){
         </a>
         <div class="nav-links">
           ${PAGES.map(p => `<a href="javascript:void(0)" data-href="${p.href}" onclick="go('${p.href}')" class="${p.href === active ? 'on' : ''}">
-            <span class="lg">${p.label}</span><span class="sm">${p.short}</span>
+            <span class="lg">${p.label}</span><span class="sm">${p.short}</span>${
+            p.href === 'tahminler.html'
+              ? '<span class="nav-rozet" id="navRozet" hidden></span>' : ''}
           </a>`).join('')}
         </div>
         <span id="authSlot"></span>
@@ -5191,6 +5230,21 @@ function watchResults(render){
     Object.keys(Store.odds).forEach(k => eski[k] = { scores: Store.odds[k].scores });
     if (JSON.stringify(yeni) === JSON.stringify(eski)) return;
     Store.odds = yeni;
+    /* Botlar oran tablosundan TÜRETİLİR (bkz. injectAI/aiPrediction),
+       Firestore'da durmazlar. Oran yokken aiPrediction null döner, yani
+       oranı girilmemiş maçta Robot ve Deli hiç oynamamış görünür. Tablo
+       sonradan yapıştırılınca tahminlerinin de belirmesi için üretimi
+       burada yeniden çalıştırmak ŞART: injectAI yalnızca açılışta ve
+       Deli'nin 15 sn'lik döngüsünde çağrılıyor, o döngü de yalnızca
+       BAŞLAMAMIŞ maçlara bakıyor — başlamış bir maçın oranı girildiğinde
+       hiçbiri tetiklenmez ve botlar herkes sayfayı yenileyene kadar
+       eksik kalırdı.
+
+       Başlamış maçlarda üretim tekrarlanabilir: Robot zaten orandan
+       sabit, Deli'nin tohumu da başlama anına kilitli (deliBucket'taki
+       kick-1 sınırı). Yani yeniden üretmek eski maçların tahminini
+       oynatmaz, puanı geriye dönük değiştirmez.                      */
+    injectAI();
     ciz();
   });
 }
@@ -5311,6 +5365,7 @@ async function boot(activePage, render){
   initReveal();
   initTilt();
   initCounters();
+  refreshEksikRozet();               // açılışta sayaç yerine otursun
   watchDeli(render);                 // Deli fikir değiştirdikçe tazele
   watchResults(render);              // gol girilince herkeste tazele
   initSurum();                       // yeni sürüm yayınlanınca haber ver
@@ -5359,6 +5414,17 @@ function authChipHtml(){
     <span class="lb">${esc(me.name)}${me.admin ? ' <b>YÖNETİCİ</b>' : ''}</span>
   </button>`;
 }
+/* Rozet üst çubukta duruyor, sayfa gövdesinde değil; her çizimde
+   elle tazelenmesi gerekiyor (nav yalnızca bir kez kuruluyor). */
+function refreshEksikRozet(){
+  const el = document.getElementById('navRozet');
+  if (!el) return;
+  const n = eksikTahminler().length;
+  el.textContent = n > 9 ? '9+' : String(n);
+  el.hidden = !n;
+  el.title = n ? n + ' maça tahmin girmedin' : '';
+}
+
 function refreshAuthChip(){
   const el = document.getElementById('authSlot');
   if (el) el.innerHTML = authChipHtml();
@@ -6401,7 +6467,8 @@ function matchCard(m){
   }
 
   return `
-  <article class="derby reveal ${st === 'live' ? 'live' : ''} ${feat ? '' : 'plain'} ${m.derby ? 'hero-match' : ''}
+  <article id="mac_${m.id}"
+           class="derby reveal ${st === 'live' ? 'live' : ''} ${feat ? '' : 'plain'} ${m.derby ? 'hero-match' : ''}
            ${status ? 'st-' + status : ''}"
            ${feat ? 'data-tilt' : ''} style="--hc:${H.c1};--ac:${A.c1}">
     <div class="derby-top">
@@ -6534,6 +6601,57 @@ function collectPicks(){
     ready.push({ id, h, a });
   });
   return { ready, bad };
+}
+
+/* Sayfanın başındaki hatırlatma. Yalnızca girilmemiş maç varken çıkar.
+   Metin tek maçta maçın adını, çoğunda sayıyı öne alıyor: "1 maça
+   tahmin girmedin" cümlesi tek maçta hangisi olduğunu söylemiyordu,
+   oysa asıl merak edilen o.                                         */
+function eksikAfis(){
+  const eksik = eksikTahminler();
+  if (!eksik.length) return '';
+  const ilk = eksik[0];
+  const kalan = new Date(ilk.dt) - NOW();
+  const ad = `${TEAMS[ilk.home].name} – ${TEAMS[ilk.away].name}`;
+  const yazi = eksik.length === 1
+    ? `<b>${ad}</b> maçına tahmin girmedin — başlamasına <b>${timeLeftShort(kalan)}</b> var.`
+    : `<b>${eksik.length} maça</b> tahmin girmedin — ilki ${ad},
+       <b>${timeLeftShort(kalan)}</b> sonra.`;
+  return `
+    <div class="eksik-afis">
+      <span class="ikon">⏰</span>
+      <span class="yazi">${yazi}</span>
+      <button class="btn" onclick="P_tahmin.eksigeGit()">Şimdi gir</button>
+    </div>`;
+}
+
+/* Afişteki düğme: ilk eksik maçın kartına kaydırır ve ev sahibi
+   kutusuna odaklanır — oraya gidip bir de elle tıklamak gerekmesin.
+
+   Hedef kart ÇOĞU ZAMAN DOM'da değildir, üç ayrı sebeple:
+     · oranı girilmemiş maçlar varsayılan KAPALI bölümde (showSoon),
+     · iki liste de sayfalanıyor (shown / shownSoon),
+     · açık bir takım/turnuva filtresi maçı eleyebiliyor.
+   Hiçbir yere götürmeyen bir "Şimdi gir" düğmesi en kötüsü olurdu,
+   o yüzden önce önünü açıp yeniden çiziyoruz.                      */
+function eksigeGit(){
+  const ilk = eksikTahminler()[0];
+  if (!ilk) return;
+
+  if (!document.getElementById('mac_' + ilk.id)){
+    const ustte = matchState(ilk) !== 'open' || hasOdds(ilk);
+    if (ustte) shown = Math.max(shown, FIXTURES.length);
+    else { showSoon = true; shownSoon = Math.max(shownSoon, FIXTURES.length); }
+    fTeam = 'ALL'; fComp = 'ALL';
+    render();
+  }
+
+  const kart = document.getElementById('mac_' + ilk.id);
+  if (!kart) return;
+  kart.scrollIntoView({ behavior:'smooth', block:'center' });
+  /* Kaydırma bitmeden odaklanırsak tarayıcı kutuyu kendi hizasına
+     çekip kaydırmayı yarıda kesiyor; kısa gecikme onu bekletiyor. */
+  setTimeout(() => document.getElementById('h_' + ilk.id)?.focus(), 420);
 }
 
 async function savePick(id, ev){
@@ -6902,6 +7020,7 @@ function render(){
 
   document.getElementById('app').innerHTML = `
     ${heroBlock()}
+    ${eksikAfis()}
     ${mediaBlock()}
     ${seasonTop ? seasonSection(true) : ''}
     ${statsBlock()}
@@ -6936,8 +7055,11 @@ function render(){
     });
   }
   initReveal(); initTilt(); initCounters();
+  /* savePick global render'ı değil BU render'ı çağırıyor; rozet
+     burada tazelenmezse tahmin kaydedilince sayaç eski değerde kalır. */
+  refreshEksikRozet();
 }
-return { heroBlock, mediaBlock, saveMedia, pickFoto, statsBlock, prizeCard, multBlock, filterBar, setTeam, setComp, showMore, showMoreSoon, toggleSoon, matchCard, togglePicks, hintOdds, savePick, saveResult, matchList, seasonBlock, seasonSection, seasonDone, pickSeason, pickSummary, rulesBlock, render };
+return { heroBlock, mediaBlock, saveMedia, pickFoto, statsBlock, prizeCard, multBlock, filterBar, setTeam, setComp, showMore, showMoreSoon, toggleSoon, matchCard, togglePicks, hintOdds, savePick, saveResult, matchList, eksikAfis, eksigeGit, seasonBlock, seasonSection, seasonDone, pickSeason, pickSummary, rulesBlock, render };
 })();
 
 /* ============================================================
@@ -9006,7 +9128,7 @@ function go(href){
 }
 
 /* auth-ui açık sayfayı yeniden çizmek için global render() bekler */
-window.render = () => { setActive(CURRENT); ROUTES[CURRENT](); };
+window.render = () => { setActive(CURRENT); ROUTES[CURRENT](); refreshEksikRozet(); };
 initShortcuts();
 initToTop();
 initTapTips();
