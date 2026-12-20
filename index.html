@@ -2598,8 +2598,9 @@ if (!firebaseConfig.projectId || firebaseConfig.projectId.includes('PROJE-ID')){
     /* Sonuçları CANLI dinler. Yönetici maç sürerken skoru güncelleyince
        herkesin tablosu kendiliğinden yenilensin diye var — yoksa
        diğer oyuncular sayfayı yenilemeden yeni golü göremezdi.
-       Yalnızca 'results' dinlenir: tahminler ve oranlar maç başlayınca
-       zaten donuyor, onları sürekli dinlemenin faydası yok.        */
+       Tahminler maç başlayınca donduğu için dinlenmez; oranlar ise
+       ARTIK dinleniyor (bkz. watchOdds) — canlı maçta oran girmeye
+       izin verdiğimizden beri değişebiliyorlar.                    */
     watchResults(cb){
       return onSnapshot(collection(db, 'results'), snap => {
         const out = {};
@@ -2607,7 +2608,12 @@ if (!firebaseConfig.projectId || firebaseConfig.projectId.includes('PROJE-ID')){
         cb(out);
       }, err => console.warn('[Cloud] sonuç dinlemesi koptu:', err));
     },
-    /* Oranlar bir kez girilip DONDURULUR: herkes aynı oranla puanlanır */
+    /* Tek bir oran tablosu geçerlidir: herkes aynı oranla puanlanır,
+       erken ya da geç tahmin etmek çarpanı değiştirmez. Tablo maç
+       SÜRERKEN de yazılabilir/düzeltilebilir (oranı kaçırılmış maçı
+       kurtarmak için) — ama yazıldığı anda herkes için aynı anda
+       geçerli olur, kimseye özel bir oran oluşmaz. Alan adı 'frozenAt'
+       olarak kaldı: eski belgelerde var, kayıt anını gösteriyor.     */
     async saveOdds(matchId, scores){
       await setDoc(doc(db, 'odds', matchId), { scores, frozenAt: serverTimestamp() });
     },
@@ -2621,6 +2627,18 @@ if (!firebaseConfig.projectId || firebaseConfig.projectId.includes('PROJE-ID')){
       const ref = doc(db, 'media', matchId);
       if (url) await setDoc(ref, { url, yazi: yazi || '', at: serverTimestamp() });
       else     await deleteDoc(ref);
+    },
+    /* Oranlar da CANLI dinlenir. Yönetici maç sürerken oran tablosunu
+       girer ya da düzeltirse (çoğu zaman kaçırılmış bir maçın oranını
+       sonradan yapıştırmak için), çarpanlar herkeste anında yerine
+       otursun — yoksa puanlar sayfa yenilenene kadar eski çarpanla
+       görünür, üstelik kimse neden değiştiğini anlamaz. */
+    watchOdds(cb){
+      return onSnapshot(collection(db, 'odds'), snap => {
+        const out = {};
+        snap.forEach(d => { const x = d.data(); if (x.scores) out[d.id] = { scores: x.scores }; });
+        cb(out);
+      }, err => console.warn('[Cloud] oran dinlemesi koptu:', err));
     },
     /* Medya eklenince/silinince herkeste anında görünsün */
     watchMedia(cb){
@@ -5131,7 +5149,7 @@ function startCountdown(target, els){
        skor geri geldiğinde boşuna yenilememek için).
      · Bir kutuya yazı yazılıyorsa çizim ertelenir — yönetici skoru
        girerken alan altından kayıp yazdığı rakam silinmesin.        */
-let sonucAbone = null, sonucBekleyen = null, medyaAbone = null;
+let sonucAbone = null, sonucBekleyen = null, medyaAbone = null, oranAbone = null;
 function watchResults(render){
   if (!window.Cloud?.watchResults) return;      // demo modda gerek yok
   sonucAbone?.();
@@ -5159,6 +5177,20 @@ function watchResults(render){
   medyaAbone = window.Cloud.watchMedia?.(yeni => {
     if (JSON.stringify(yeni) === JSON.stringify(Store.media)) return;
     Store.media = yeni;
+    ciz();
+  });
+
+  /* Oranlar da canlı: yönetici maç sürerken eksik oranı yapıştırınca
+     çarpanlar ve puanlar herkeste aynı anda düzelsin. Karşılaştırma
+     __i önbelleğini GÖRMEZ, çünkü Store.odds'a hep yeni nesneler
+     yazılıyor; eski nesne gittiği için önbellek de kendiliğinden
+     geçersizleşir (bkz. oddsInfo).                                  */
+  oranAbone?.();
+  oranAbone = window.Cloud.watchOdds?.(yeni => {
+    const eski = {};
+    Object.keys(Store.odds).forEach(k => eski[k] = { scores: Store.odds[k].scores });
+    if (JSON.stringify(yeni) === JSON.stringify(eski)) return;
+    Store.odds = yeni;
     ciz();
   });
 }
@@ -6396,12 +6428,30 @@ function matchCard(m){
         </div>
       </div>
       ${pickArea}
-      ${isAdmin() && st === 'open' ? `
+      ${/* Oran kutusu maç BAŞLADIKTAN sonra da duruyor, hatta maç BİTSE
+           bile — ama bittikten sonra yalnızca oran HİÇ girilmemişse.
+           İki durumu ayırmak şart:
+
+             eksik oranı TAMAMLAMAK  → serbest. Oran yoksa çarpan 1'dir
+               (bkz. scoreMult), yani o maç herkese düz puanlanır ve
+               riskli skoru tutturan oyuncu hak ettiğini alamaz. Tabloyu
+               sonradan yapıştırmak bu eksiği kapatır; çarpan HEP
+               gerçekleşen sonuçtan hesaplandığı için de aynı kademedeki
+               herkese birebir aynı oranda yansır, kimseye özel bir
+               çarpan oluşmaz.
+
+             girili oranı DEĞİŞTİRMEK → biten maçta yasak. Orada tablo
+               oynatmak, verilmiş puanı geriye dönük yeniden yazmak olur.
+
+           Bu yüzden koşul 'st !== done' değil, 'st !== done || !oddsReady'.
+           Düzenleme düğmesi biten maçta hiç çıkmaz.                     */''}
+      ${isAdmin() && (st !== 'done' || !oddsReady) ? `
         <div class="admin-box">
           <div class="lbl">Doğru skor oranları</div>
           <span style="font-size:11px;color:var(--faint);flex:1">
             ${oddsReady ? Object.keys(oddsInfo(m.id).scores).length + ' skor girili'
-                        : 'girilmedi — maç kapalı'}
+                        : st === 'open' ? 'girilmedi — maç kapalı'
+                        : 'girilmedi — maç ×1 puanlanıyor'}
           </span>
           <button class="btn" onclick="openOddsModal('${m.id}')">
             ${oddsReady ? 'Düzenle' : 'Oran yapıştır'}
@@ -6828,8 +6878,10 @@ function rulesBlock(){
 
       <div class="note" style="margin-top:10px">
         
-        <span>Oranlar maç <b>açılırken dondurulur</b>: erken ya da geç tahmin
-        etmen puanını değiştirmez, herkes aynı oranla puanlanır.
+        <span>Oranlar <b>herkes için aynıdır</b>: erken ya da geç tahmin
+        etmen puanını değiştirmez. Bir maçın oran tablosu eksik kaldıysa
+        maç sürerken de tamamlanabilir — o zaman çarpanlar herkeste aynı
+        anda yerine oturur, kimseye özel bir oran uygulanmaz.
         Tahminler maç başlama saatinde kilitlenir ve herkese açılır.</span>
       </div>
 
@@ -7007,6 +7059,21 @@ function closeOdds(){
 
 function oddsModalHtml(){
   const m = FIXTURE_BY_ID[oddsMatchId];
+  const st = matchState(m);
+  const basladi = st !== 'open';          // süren ya da bitmiş
+  /* Maç başladıktan sonra YAYIN ÖNCESİ oran istenir, canlı/kapanış oranı
+     değil. Sonradan bakılan oran zaten olan golü ucuzlatır: 2-0 bittiyse
+     "2:0" tablonun en kısa oranı olur, çarpanı ×1'e iner ve o skoru maçtan
+     ÖNCE bilen oyuncu tam isabetinin karşılığını alamaz. Yani maç sonrası
+     oran, doğru tahmini CEZALANDIRIR — eksik oranı tamamlamanın amacı ise
+     tam tersi. Uyarı bu yüzden burada duruyor ve biten maçta da çıkar.  */
+  const uyari = !basladi ? '' : `
+      <div class="note" style="margin-bottom:12px;border-color:var(--gold)">
+        <span>⚠ <b>${st === 'live' ? 'Maç sürüyor' : 'Maç bitti'}.</b> Buraya
+        <b>maç öncesi</b> oran tablosunu yapıştır — maç sırasındaki ya da
+        kapanış oranlarını değil. Sonradan bakılan oran, atılmış golü
+        ucuzlattığı için o skoru önceden bilen oyuncunun çarpanını düşürür.</span>
+      </div>`;
   return `<div class="modal-card" style="max-width:520px">
     <button class="modal-x" onclick="closeOdds()" aria-label="Kapat">✕</button>
     <div class="modal-head">
@@ -7017,6 +7084,7 @@ function oddsModalHtml(){
       </div>
     </div>
     <div class="modal-body">
+      ${uyari}
       <div class="note" style="margin-bottom:14px">
         <span>Bahis sitesindeki <b>doğru skor</b> tablosunu seç, kopyala,
         buraya yapıştır. Skorlar <b>ev sahibi:deplasman</b> sırasıyla okunur.</span>
@@ -7025,7 +7093,8 @@ function oddsModalHtml(){
         oninput="previewOdds()"></textarea>
       <div id="odds-preview">${oddsPreviewHtml()}</div>
       <div style="display:flex;gap:9px;margin-top:14px">
-        <button class="btn" style="flex:1" onclick="saveOddsDraft()">Kaydet ve maçı aç</button>
+        <button class="btn" style="flex:1" onclick="saveOddsDraft()">${
+          basladi ? 'Kaydet' : 'Kaydet ve maçı aç'}</button>
         <button class="btn ghost" onclick="closeOdds()">Vazgeç</button>
       </div>
     </div>
@@ -7083,7 +7152,13 @@ async function saveOddsDraft(){
   try { await setOdds(oddsMatchId, oddsDraft); }
   catch(e){ toast('Kaydedilemedi: ' + (e.message || '')); return; }
   closeOdds();
-  toast(`<b>${Object.keys(oddsDraft).length} oran</b> kaydedildi — maç tahmine açıldı`);
+  /* BAŞLAMIŞ maç tahmine AÇILMAZ (süren de, biten de); orada kaydetmenin
+     anlamı çarpanların yerine oturmasıdır. İki durumu aynı cümleyle
+     bildirmek yanıltıcı olurdu — yönetici maçın yeniden tahmine açıldığını
+     sanabilirdi. */
+  const basladi = matchState(FIXTURE_BY_ID[oddsMatchId]) !== 'open';
+  toast(`<b>${Object.keys(oddsDraft).length} oran</b> kaydedildi${
+    basladi ? ' — çarpanlar güncellendi' : ' — maç tahmine açıldı'}`);
   window.render();
 }
 
@@ -7960,10 +8035,18 @@ function teamsInLine(line){
   return hits.sort((a, b) => a.at - b.at).map(h => h.code);
 }
 
-/* Verilen takımlara uyan, tahmine açılabilir en yakın maç */
+/* Verilen takımlara uyan, tahmine açılabilir en yakın maç.
+
+   ÖNCE başlamamış maçlara bakılır, hiç yoksa SÜREN maça düşülür.
+   Sıra bilerek böyle: toplu yapıştırma çoğunlukla haftanın gelecek
+   maçları için yapılıyor, aynı eşleşmenin bir de süren maçı varsa
+   (tarihe göre sıralı listede süren maç önce gelir) yanlışlıkla ona
+   yazılırdı. Süren maç yalnızca başka aday kalmadığında seçilir —
+   yani "oranı kaçmış maçı sonradan gir" durumunda.                */
 function fixtureFor(codes){
-  const cand = FIXTURES.filter(m => matchState(m) === 'open' &&
+  const uyan = d => FIXTURES.filter(m => matchState(m) === d &&
     codes.includes(m.home) && codes.includes(m.away));
+  const cand = uyan('open').length ? uyan('open') : uyan('live');
   if (!cand.length) return null;
   /* Ev sahibi sırası tutan varsa onu seç (ilk/ikinci devre ayrımı) */
   const exact = cand.filter(m => codes.indexOf(m.home) < codes.indexOf(m.away));
@@ -8638,6 +8721,21 @@ function historyCard(m){
         <div class="note" style="margin-top:13px">
           <span>Maçın kralı: <b>${esc(best.map(x => x.u.name).join(', '))}</b>
           — ${best[0].pts} puan${best[0].p.h === r.h && best[0].p.a === r.a ? ' (tam isabet)' : ''}</span>
+        </div>` : ''}
+
+      ${/* Oranı hiç girilmemiş BİTMİŞ maç için yöneticiye tek giriş noktası.
+           Tahminler sayfası biten maçı listelemediği için (upcomingFixtures)
+           kutu orada görünemezdi; oranı kaçırılmış maç da tam olarak burada,
+           geçmişte duruyor. Yalnızca oran YOKKEN çıkar: eksiği tamamlamak
+           serbest, girili tabloyu sonradan oynatmak değil (bkz. matchCard'daki
+           aynı ayrım). Kaydedilince watchOdds herkeste puanları tazeler.    */''}
+      ${isAdmin() && !hasOdds(m) ? `
+        <div class="admin-box" style="margin-top:13px">
+          <div class="lbl">Doğru skor oranları</div>
+          <span style="font-size:11px;color:var(--faint);flex:1">
+            girilmedi — bu maç herkese ×1 puanlanıyor
+          </span>
+          <button class="btn" onclick="openOddsModal('${m.id}')">Oran yapıştır</button>
         </div>` : ''}
 
       <button class="reveal-btn" onclick="P_gecmis.togglePicks('${m.id}', this)">
